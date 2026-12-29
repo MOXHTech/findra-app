@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.2.3}"
+VERSION="${VERSION:-1.2.0}"
 CONFIGURATION="${CONFIGURATION:-release}"
 OUT_DIR="${OUT_DIR:-$ROOT/build}"
 FINDRA_REPO="${FINDRA_REPO:-$ROOT/../findra}"
@@ -71,6 +71,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <string>$VERSION</string>
   <key>CFBundleVersion</key>
   <string>$VERSION</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>Copyright © 2026 MOXHTech. All rights reserved.</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>

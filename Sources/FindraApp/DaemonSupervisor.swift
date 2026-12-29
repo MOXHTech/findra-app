@@ -9,6 +9,10 @@ actor DaemonSupervisor {
         spawnedProcess?.isRunning == true
     }
 
+    func canLocateDaemon() -> Bool {
+        (try? locateDaemon()) != nil
+    }
+
     func ensureRunning(socketPath: String, forceRestart: Bool = false) async throws {
         if !forceRestart, FileManager.default.fileExists(atPath: socketPath) {
             return

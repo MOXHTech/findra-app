@@ -1,5 +1,5 @@
+import AppKit
 import SwiftUI
-import ServiceManagement
 
 @MainActor
 final class PreferencesViewModel: ObservableObject {
@@ -10,8 +10,7 @@ final class PreferencesViewModel: ObservableObject {
             defer { isUpdatingLoginItem = false }
             do {
                 try loginItem.setEnabled(launchAtLogin)
-                loginItemError = loginItem.isEnabled == launchAtLogin
-                    ? nil : "Allow Findra in System Settings > General > Login Items."
+                loginItemError = nil
                 launchAtLogin = loginItem.isEnabled
             } catch {
                 launchAtLogin = oldValue
@@ -19,8 +18,23 @@ final class PreferencesViewModel: ObservableObject {
             }
         }
     }
-    @Published var globalShortcut: String {
-        didSet { defaults.set(globalShortcut, forKey: "globalShortcut") }
+    @Published var hotKeyShortcut: HotKeyShortcut {
+        didSet {
+            guard hotKeyShortcut != oldValue else { return }
+            if let encoded = try? JSONEncoder().encode(hotKeyShortcut) {
+                defaults.set(encoded, forKey: Self.hotKeyShortcutKey)
+            }
+            onHotKeyShortcutChanged?(hotKeyShortcut)
+        }
+    }
+    @Published var keepDockIconWhenClosed: Bool {
+        didSet { defaults.set(keepDockIconWhenClosed, forKey: "keepDockIconWhenClosed") }
+    }
+    @Published var keepMenuBarIconWhenClosed: Bool {
+        didSet {
+            defaults.set(keepMenuBarIconWhenClosed, forKey: "keepMenuBarIconWhenClosed")
+            onMenuBarVisibilityChanged?()
+        }
     }
     @Published var skipPermissionOnboarding: Bool {
         didSet { defaults.set(skipPermissionOnboarding, forKey: "skipPermissionOnboarding") }
@@ -28,26 +42,38 @@ final class PreferencesViewModel: ObservableObject {
     @Published var automaticallyCheckForUpdates: Bool {
         didSet { defaults.set(automaticallyCheckForUpdates, forKey: "automaticallyCheckForUpdates") }
     }
-    @Published var dismissedStarBanner: Bool {
-        didSet { defaults.set(dismissedStarBanner, forKey: "dismissedStarBanner") }
-    }
     @Published private(set) var ignoredPermissionPaths: [String] {
         didSet { defaults.set(ignoredPermissionPaths, forKey: "ignoredPermissionPaths") }
     }
     @Published private(set) var loginItemError: String?
+
+    var onHotKeyShortcutChanged: ((HotKeyShortcut) -> Void)?
+    var onMenuBarVisibilityChanged: (() -> Void)?
+
     private var isUpdatingLoginItem = false
     private let loginItem: any LoginItemService
     private let defaults: UserDefaults
+    private static let hotKeyShortcutKey = "hotKeyShortcutData"
 
-    init(defaults: UserDefaults = .standard, loginItem: any LoginItemService = SystemLoginItem()) {
+    init(defaults: UserDefaults = .standard, loginItem: any LoginItemService = LaunchAgentLoginItem()) {
         self.defaults = defaults
         self.loginItem = loginItem
         self.launchAtLogin = loginItem.isEnabled
-        self.globalShortcut = defaults.string(forKey: "globalShortcut") ?? "Option Space"
+        if let data = defaults.data(forKey: Self.hotKeyShortcutKey),
+           let decoded = try? JSONDecoder().decode(HotKeyShortcut.self, from: data) {
+            self.hotKeyShortcut = decoded
+        } else {
+            self.hotKeyShortcut = .defaultShortcut
+        }
+        self.keepDockIconWhenClosed = defaults.object(forKey: "keepDockIconWhenClosed") as? Bool ?? false
+        self.keepMenuBarIconWhenClosed = defaults.object(forKey: "keepMenuBarIconWhenClosed") as? Bool ?? true
         self.skipPermissionOnboarding = defaults.object(forKey: "skipPermissionOnboarding") as? Bool ?? false
         self.automaticallyCheckForUpdates = defaults.object(forKey: "automaticallyCheckForUpdates") as? Bool ?? true
-        self.dismissedStarBanner = defaults.object(forKey: "dismissedStarBanner") as? Bool ?? false
         self.ignoredPermissionPaths = defaults.stringArray(forKey: "ignoredPermissionPaths") ?? []
+    }
+
+    var shouldTerminateAfterLastWindowClosed: Bool {
+        !keepDockIconWhenClosed && !keepMenuBarIconWhenClosed
     }
 
     func isPermissionWarningIgnored(_ path: String) -> Bool {
@@ -71,18 +97,27 @@ struct PreferencesView: View {
 
     var body: some View {
         Form {
-            Section {
-                aboutAndUpdatesCard
+            Section("Updates") {
+                updatesSection
             }
 
             Section("General") {
-                Toggle("Launch Findra at login", isOn: $model.launchAtLogin)
+                Toggle("Launch Findra at login (menu bar only)", isOn: $model.launchAtLogin)
                 if let error = model.loginItemError {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
-                LabeledContent("Global shortcut", value: model.globalShortcut)
+                LabeledContent("Global shortcut") {
+                    ShortcutRecorderButton(shortcut: $model.hotKeyShortcut)
+                }
+                Toggle("Keep Dock icon when window is closed", isOn: $model.keepDockIconWhenClosed)
+                Toggle("Keep menu bar icon when window is closed", isOn: $model.keepMenuBarIconWhenClosed)
+                if model.shouldTerminateAfterLastWindowClosed {
+                    Text("Closing the main window will quit Findra.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle("Hide permission warning", isOn: $model.skipPermissionOnboarding)
             }
 
@@ -106,35 +141,22 @@ struct PreferencesView: View {
                     }
                 }
             }
-
-            Section("Search engine") {
-                LabeledContent("Findra", value: appVersion)
-                Text("Findra uses one local index shared by the app and CLI.")
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .padding()
-        .frame(width: 540)
+        .frame(width: 520)
         .background(FindraPalette.windowBackground(colorScheme))
     }
 
-    private var aboutAndUpdatesCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var updatesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                if let icon = NSApplication.shared.applicationIconImage {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .frame(width: 40, height: 40)
-                }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Findra")
+                    Text("Findra v\(appVersion)")
                         .font(.headline)
-                    Text("Version v\(appVersion)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
                         .monospacedDigit()
+                    updateStatusRow
                 }
                 Spacer()
                 Button {
@@ -152,79 +174,18 @@ struct PreferencesView: View {
                 .disabled(updater.state.isBusy)
             }
 
-            updateStatusRow
-
-            Divider()
-
-            HStack {
-                HStack(spacing: 6) {
-                    Text("Automatically check for updates")
-                    Image(systemName: "questionmark.circle")
-                        .foregroundStyle(.secondary)
-                        .help("Checks GitHub Releases once a day for new Findra versions.")
-                }
-                Spacer()
-                Toggle("", isOn: $model.automaticallyCheckForUpdates)
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Button {
-                    NSWorkspace.shared.open(FindraLinks.website)
-                } label: {
-                    Label("Website", systemImage: "globe")
-                }
-                Button {
-                    updater.openReleaseNotes()
-                } label: {
-                    Label("Release Notes", systemImage: "arrow.up.right.square")
-                }
-                Button {
-                    NSWorkspace.shared.open(FindraLinks.help)
-                } label: {
-                    Label("Help & Guide", systemImage: "graduationcap")
-                }
-                Spacer()
-            }
-
-            if !model.dismissedStarBanner {
-                HStack(spacing: 8) {
-                    Image(systemName: "star.fill")
-                        .foregroundStyle(.orange)
-                    Text("Enjoying Findra? Star us on GitHub.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Star on GitHub") {
-                        NSWorkspace.shared.open(FindraLinks.repository)
-                    }
-                    .controlSize(.small)
-                    Button {
-                        model.dismissedStarBanner = true
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Dismiss")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 8))
-            }
+            Toggle("Automatically check for updates", isOn: $model.automaticallyCheckForUpdates)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder
     private var updateStatusRow: some View {
         switch updater.state {
         case .idle:
-            EmptyView()
+            Text("Checks GitHub Releases for newer versions.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .checking:
             Text("Checking GitHub Releases...")
                 .font(.caption)
@@ -239,7 +200,6 @@ struct PreferencesView: View {
                     Label("Findra v\(update.version) is available.", systemImage: "arrow.down.circle.fill")
                         .font(.caption)
                         .foregroundStyle(Color.accentColor)
-                    Spacer()
                     Button("Download Update") {
                         Task { await updater.downloadUpdate() }
                     }
@@ -250,14 +210,13 @@ struct PreferencesView: View {
                     Text(notes)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(4)
+                        .lineLimit(3)
                 }
             }
         case .downloading(let update, let progress):
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Downloading Findra v\(update.version)...")
-                    Spacer()
+                    Text("Downloading v\(update.version)...")
                     if let progress {
                         Text("\(Int((progress * 100).rounded()))%")
                             .monospacedDigit()
@@ -273,10 +232,9 @@ struct PreferencesView: View {
             }
         case .readyToInstall(let update, _):
             HStack(spacing: 8) {
-                Label("Findra v\(update.version) downloaded. Restart to apply.", systemImage: "checkmark.circle.fill")
+                Label("v\(update.version) ready. Restart to apply.", systemImage: "checkmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.green)
-                Spacer()
                 Button("Restart & Update") {
                     updater.restartAndInstall()
                 }
@@ -284,17 +242,72 @@ struct PreferencesView: View {
                 .buttonStyle(.borderedProminent)
             }
         case .installing(let update):
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("Installing Findra v\(update.version) and restarting...")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            Text("Installing v\(update.version) and restarting...")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .failed(let message):
             Label(message, systemImage: "exclamationmark.triangle")
                 .font(.caption)
                 .foregroundStyle(.orange)
         }
+    }
+}
+
+private struct ShortcutRecorderButton: View {
+    @Binding var shortcut: HotKeyShortcut
+    @State private var isRecording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                if isRecording {
+                    stopRecording()
+                } else {
+                    startRecording()
+                }
+            } label: {
+                Text(isRecording ? "Press shortcut..." : shortcut.displayString)
+                    .monospacedDigit()
+                    .frame(minWidth: 110)
+            }
+            .buttonStyle(.bordered)
+            .tint(isRecording ? .accentColor : nil)
+            .help(isRecording ? "Press a modifier + key combination, or Esc to cancel" : "Click to record a new global shortcut")
+
+            if shortcut != .defaultShortcut && !isRecording {
+                Button("Reset") {
+                    shortcut = .defaultShortcut
+                }
+                .controlSize(.small)
+            }
+        }
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording() {
+        stopRecording()
+        isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == 53 { // Escape
+                stopRecording()
+                return nil
+            }
+            if let recorded = HotKeyShortcut(event: event) {
+                shortcut = recorded
+                stopRecording()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        isRecording = false
     }
 }
 
@@ -304,25 +317,57 @@ protocol LoginItemService {
     func setEnabled(_ enabled: Bool) throws
 }
 
+/// Uses a per-user LaunchAgent plist so login startup works reliably for both
+/// ad-hoc signed and Developer ID signed builds and passes `--launched-at-login`
+/// to keep the initial launch menu-bar-only.
 @MainActor
-struct SystemLoginItem: LoginItemService {
-    private var isAppBundle: Bool {
-        Bundle.main.bundleURL.pathExtension == "app"
-            && NSClassFromString("XCTestCase") == nil
+struct LaunchAgentLoginItem: LoginItemService {
+    static let label = "com.findra.app"
+    static let loginArgument = "--launched-at-login"
+
+    private let launchAgentsDirectory: URL
+    private let executableURL: () -> URL?
+
+    init(
+        launchAgentsDirectory: URL = URL(fileURLWithPath: NSHomeDirectory())
+            .appending(path: "Library/LaunchAgents"),
+        executableURL: @escaping () -> URL? = { Bundle.main.executableURL }
+    ) {
+        self.launchAgentsDirectory = launchAgentsDirectory
+        self.executableURL = executableURL
+    }
+
+    private var plistURL: URL {
+        launchAgentsDirectory.appending(path: "\(Self.label).plist")
     }
 
     var isEnabled: Bool {
-        isAppBundle && SMAppService.mainApp.status == .enabled
+        FileManager.default.fileExists(atPath: plistURL.path)
     }
 
     func setEnabled(_ enabled: Bool) throws {
-        guard isAppBundle else {
-            throw CocoaError(.featureUnsupported)
-        }
         if enabled {
-            try SMAppService.mainApp.register()
-        } else {
-            try SMAppService.mainApp.unregister()
+            guard let executablePath = executableURL()?.path, !executablePath.isEmpty else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            try FileManager.default.createDirectory(
+                at: launchAgentsDirectory,
+                withIntermediateDirectories: true
+            )
+            let plist: [String: Any] = [
+                "Label": Self.label,
+                "ProgramArguments": [executablePath, Self.loginArgument],
+                "RunAtLoad": true,
+                "KeepAlive": false
+            ]
+            let data = try PropertyListSerialization.data(
+                fromPropertyList: plist,
+                format: .xml,
+                options: 0
+            )
+            try data.write(to: plistURL, options: .atomic)
+        } else if FileManager.default.fileExists(atPath: plistURL.path) {
+            try FileManager.default.removeItem(at: plistURL)
         }
     }
 }

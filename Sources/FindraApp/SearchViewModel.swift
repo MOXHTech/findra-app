@@ -53,6 +53,7 @@ final class SearchViewModel: ObservableObject {
     private var lastIndexedFileCount: UInt64 = 0
     private var lastAutomaticListRefresh = Date.distantPast
     private var searchGeneration: UInt64 = 0
+    private var didAttemptDaemonUpgrade = false
     private var ownerTask: Task<Void, Never>?
     private var pendingOwners: [UInt64: FileEntry] = [:]
     private var loadingOwnerIDs: Set<UInt64> = []
@@ -178,6 +179,15 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
+    static func shouldUpgradeDaemon(runningVersion: String, targetVersion: String = appVersion) -> Bool {
+        let trimmed = runningVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        guard let running = SemanticVersion(trimmed), let target = SemanticVersion(targetVersion) else {
+            return false
+        }
+        return running < target
+    }
+
     private func applyStatus(_ stats: IndexStats) {
         let totalChanged = stats.totalFiles != lastIndexedFileCount
         self.stats = stats
@@ -186,6 +196,15 @@ final class SearchViewModel: ObservableObject {
             selectedIndexPath = stats.watchStatus.first?.path
         }
         errorMessage = nil
+        if !didAttemptDaemonUpgrade && Self.shouldUpgradeDaemon(runningVersion: stats.daemonVersion) {
+            didAttemptDaemonUpgrade = true
+            Task {
+                try? await daemon.restartBundledDaemon()
+                refreshStatus()
+                await runSearch()
+            }
+            return
+        }
         refreshVisibleIndexIfNeeded(totalChanged: totalChanged, totalFiles: stats.totalFiles)
     }
 

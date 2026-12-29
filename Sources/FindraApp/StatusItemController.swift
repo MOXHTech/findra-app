@@ -2,17 +2,62 @@ import AppKit
 
 @MainActor
 final class StatusItemController: NSObject {
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private var onOpen: (() -> Void)?
-    private var observesAppearance = false
+    struct Actions {
+        let onQuickSearch: () -> Void
+        let onSettings: () -> Void
+        let onCheckUpdates: () -> Void
+        let onAbout: () -> Void
+        let onHelp: () -> Void
+        let onQuit: () -> Void
+    }
 
-    func configure(onOpen: @escaping () -> Void) {
-        self.onOpen = onOpen
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var actions: Actions?
+    private var observesAppearance = false
+    private weak var quickSearchItem: NSMenuItem?
+
+    func configure(shortcutDisplay: String, actions: Actions) {
+        self.actions = actions
         guard let button = statusItem.button else { return }
         updateImage()
         button.imagePosition = .imageOnly
-        button.target = self
-        button.action = #selector(openFindra)
+
+        let menu = NSMenu()
+        let quickSearch = NSMenuItem(
+            title: "Quick Search (\(shortcutDisplay))",
+            action: #selector(quickSearchClicked),
+            keyEquivalent: ""
+        )
+        quickSearch.target = self
+        menu.addItem(quickSearch)
+        self.quickSearchItem = quickSearch
+
+        menu.addItem(.separator())
+
+        let settings = NSMenuItem(title: "Settings...", action: #selector(settingsClicked), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+
+        let updates = NSMenuItem(title: "Check for Updates...", action: #selector(checkUpdatesClicked), keyEquivalent: "")
+        updates.target = self
+        menu.addItem(updates)
+
+        let about = NSMenuItem(title: "About Findra", action: #selector(aboutClicked), keyEquivalent: "")
+        about.target = self
+        menu.addItem(about)
+
+        let help = NSMenuItem(title: "Help", action: #selector(helpClicked), keyEquivalent: "")
+        help.target = self
+        menu.addItem(help)
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(title: "Quit Findra", action: #selector(quitClicked), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        statusItem.menu = menu
+
         if !observesAppearance {
             observesAppearance = true
             DistributedNotificationCenter.default().addObserver(
@@ -24,13 +69,24 @@ final class StatusItemController: NSObject {
         }
     }
 
+    func updateShortcutDisplay(_ display: String) {
+        quickSearchItem?.title = "Quick Search (\(display))"
+    }
+
+    func setVisible(_ visible: Bool) {
+        statusItem.isVisible = visible
+    }
+
     deinit {
         DistributedNotificationCenter.default().removeObserver(self)
     }
 
-    @objc private func openFindra() {
-        onOpen?()
-    }
+    @objc private func quickSearchClicked() { actions?.onQuickSearch() }
+    @objc private func settingsClicked() { actions?.onSettings() }
+    @objc private func checkUpdatesClicked() { actions?.onCheckUpdates() }
+    @objc private func aboutClicked() { actions?.onAbout() }
+    @objc private func helpClicked() { actions?.onHelp() }
+    @objc private func quitClicked() { actions?.onQuit() }
 
     @objc private func systemAppearanceChanged() {
         updateImage()

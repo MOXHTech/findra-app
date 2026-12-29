@@ -13,6 +13,11 @@ protocol DaemonClient: Sendable {
     func addExcludedPath(_ path: String) async throws
     func removeExcludedPath(_ path: String) async throws
     func stopDaemon() async throws
+    func restartBundledDaemon() async throws
+}
+
+extension DaemonClient {
+    func restartBundledDaemon() async throws {}
 }
 
 enum DaemonClientError: LocalizedError {
@@ -219,6 +224,19 @@ struct SocketDaemonClient: DaemonClient {
         default:
             throw DaemonClientError.unexpectedResponse
         }
+    }
+
+    func restartBundledDaemon() async throws {
+        guard await supervisor.canLocateDaemon() else { return }
+        try? await stopDaemon()
+        // Wait for the previous daemon to release index.db and remove its socket.
+        for _ in 0..<40 {
+            if !FileManager.default.fileExists(atPath: socketPath) {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try await supervisor.ensureRunning(socketPath: socketPath, forceRestart: true)
     }
 
     private func send(_ request: DaemonRequest) async throws -> DaemonResponse {
