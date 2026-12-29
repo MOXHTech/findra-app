@@ -8,14 +8,6 @@ Findra is the native macOS desktop app for the `findra` file search daemon. It g
 
 ![Findra search demo](docs/assets/findra-search-demo.gif)
 
-## Download
-
-Download Findra 1.1.3 from the GitHub Release:
-
-- [Findra-1.1.3-macos-arm64.dmg](https://github.com/MOXHTech/findra-app/releases/download/v1.1.3/Findra-1.1.3-macos-arm64.dmg): recommended installer image for Apple Silicon Macs.
-- [Findra-1.1.3-macos-arm64.zip](https://github.com/MOXHTech/findra-app/releases/download/v1.1.3/Findra-1.1.3-macos-arm64.zip): archive fallback.
-- `.sha256` files are published beside each asset for checksum verification.
-
 ## Capabilities
 
 - Native SwiftUI macOS app, designed for the current macOS platform direction.
@@ -75,15 +67,13 @@ Remove a local install:
 ./scripts/uninstall-local.sh
 ```
 
-## Download Distribution
+Sign and notarize with a Developer ID certificate (optional):
 
-Findra is distributed as an open-source macOS app through GitHub Releases, not the Mac App Store. Release assets include:
-
-- `.dmg`: recommended download for most users, with the daemon included inside `Findra.app`.
-- `.zip`: fallback download for users who prefer archives.
-- `.sha256`: checksum files for verifying downloads.
-
-The local build is ad-hoc signed for development testing. Public downloads can run without Mac App Store distribution; Developer ID signing and notarization are still recommended before broad release to reduce Gatekeeper friction.
+```bash
+DEVELOPER_ID_APP="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="your-notarytool-profile" \
+./scripts/package-local.sh
+```
 
 ## License
 

@@ -46,18 +46,26 @@ final class PreferencesViewModel: ObservableObject {
         didSet { defaults.set(ignoredPermissionPaths, forKey: "ignoredPermissionPaths") }
     }
     @Published private(set) var loginItemError: String?
+    @Published private(set) var cliStatus: CliInstallStatus = .binaryUnavailable
+    @Published private(set) var cliError: String?
 
     var onHotKeyShortcutChanged: ((HotKeyShortcut) -> Void)?
     var onMenuBarVisibilityChanged: (() -> Void)?
 
     private var isUpdatingLoginItem = false
     private let loginItem: any LoginItemService
+    private let cliInstaller: any CliInstallerService
     private let defaults: UserDefaults
     private static let hotKeyShortcutKey = "hotKeyShortcutData"
 
-    init(defaults: UserDefaults = .standard, loginItem: any LoginItemService = LaunchAgentLoginItem()) {
+    init(
+        defaults: UserDefaults = .standard,
+        loginItem: any LoginItemService = LaunchAgentLoginItem(),
+        cliInstaller: any CliInstallerService = SystemCliInstaller()
+    ) {
         self.defaults = defaults
         self.loginItem = loginItem
+        self.cliInstaller = cliInstaller
         self.launchAtLogin = loginItem.isEnabled
         if let data = defaults.data(forKey: Self.hotKeyShortcutKey),
            let decoded = try? JSONDecoder().decode(HotKeyShortcut.self, from: data) {
@@ -70,6 +78,35 @@ final class PreferencesViewModel: ObservableObject {
         self.skipPermissionOnboarding = defaults.object(forKey: "skipPermissionOnboarding") as? Bool ?? false
         self.automaticallyCheckForUpdates = defaults.object(forKey: "automaticallyCheckForUpdates") as? Bool ?? true
         self.ignoredPermissionPaths = defaults.stringArray(forKey: "ignoredPermissionPaths") ?? []
+        self.cliStatus = cliInstaller.status()
+    }
+
+    var cliLinkPath: String {
+        cliInstaller.linkPath
+    }
+
+    func refreshCliStatus() {
+        cliStatus = cliInstaller.status()
+    }
+
+    func installCliCommand() {
+        do {
+            try cliInstaller.install()
+            cliError = nil
+        } catch {
+            cliError = error.localizedDescription
+        }
+        cliStatus = cliInstaller.status()
+    }
+
+    func uninstallCliCommand() {
+        do {
+            try cliInstaller.uninstall()
+            cliError = nil
+        } catch {
+            cliError = error.localizedDescription
+        }
+        cliStatus = cliInstaller.status()
     }
 
     var shouldTerminateAfterLastWindowClosed: Bool {
@@ -121,6 +158,10 @@ struct PreferencesView: View {
                 Toggle("Hide permission warning", isOn: $model.skipPermissionOnboarding)
             }
 
+            Section("Command Line Tool") {
+                cliToolSection
+            }
+
             Section("Permission warning whitelist") {
                 if model.ignoredPermissionPaths.isEmpty {
                     Text("No paths are hidden from permission warnings.")
@@ -147,6 +188,69 @@ struct PreferencesView: View {
         .padding()
         .frame(width: 520)
         .background(FindraPalette.windowBackground(colorScheme))
+        .onAppear { model.refreshCliStatus() }
+    }
+
+    private var cliToolSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("findra CLI")
+                        .font(.headline)
+                    cliStatusLabel
+                }
+                Spacer()
+                switch model.cliStatus {
+                case .installed:
+                    Button("Uninstall") {
+                        model.uninstallCliCommand()
+                    }
+                case .conflict:
+                    Button("Replace Link") {
+                        model.installCliCommand()
+                    }
+                case .notInstalled:
+                    Button("Install 'findra' Command") {
+                        model.installCliCommand()
+                    }
+                    .buttonStyle(.borderedProminent)
+                case .binaryUnavailable:
+                    Button("Unavailable") {}
+                        .disabled(true)
+                }
+            }
+            if let error = model.cliError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var cliStatusLabel: some View {
+        switch model.cliStatus {
+        case .installed(let linkPath, _):
+            Label("Installed at \(linkPath)", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .conflict(let linkPath, let existingTarget):
+            Label(
+                existingTarget.map { "\(linkPath) points to \($0)" } ?? "\(linkPath) already exists",
+                systemImage: "exclamationmark.triangle"
+            )
+            .font(.caption)
+            .foregroundStyle(.orange)
+        case .notInstalled(let linkPath):
+            Text("Creates a symlink at \(linkPath) sharing the same local index.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .binaryUnavailable:
+            Text("Bundled 'findra' binary is not present in this build.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var updatesSection: some View {
