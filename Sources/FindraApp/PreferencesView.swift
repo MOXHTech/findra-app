@@ -141,7 +141,7 @@ struct PreferencesView: View {
                     Task { await updater.checkForUpdates() }
                 } label: {
                     HStack(spacing: 6) {
-                        if updater.state == .checking {
+                        if updater.state.isBusy {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: "arrow.triangle.2.circlepath")
@@ -149,7 +149,7 @@ struct PreferencesView: View {
                         Text("Check for Updates")
                     }
                 }
-                .disabled(updater.state == .checking)
+                .disabled(updater.state.isBusy)
             }
 
             updateStatusRow
@@ -234,16 +234,61 @@ struct PreferencesView: View {
                 .font(.caption)
                 .foregroundStyle(.green)
         case .available(let update):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Label("Findra v\(update.version) is available.", systemImage: "arrow.down.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                    Button("Download Update") {
+                        Task { await updater.downloadUpdate() }
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                }
+                if let notes = update.releaseNotes {
+                    Text(notes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
+            }
+        case .downloading(let update, let progress):
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Downloading Findra v\(update.version)...")
+                    Spacer()
+                    if let progress {
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .monospacedDigit()
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                if let progress {
+                    ProgressView(value: progress)
+                } else {
+                    ProgressView()
+                }
+            }
+        case .readyToInstall(let update, _):
             HStack(spacing: 8) {
-                Label("Findra v\(update.version) is available.", systemImage: "arrow.down.circle.fill")
+                Label("Findra v\(update.version) downloaded. Restart to apply.", systemImage: "checkmark.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(.green)
                 Spacer()
-                Button("Download") {
-                    updater.openDownload()
+                Button("Restart & Update") {
+                    updater.restartAndInstall()
                 }
                 .controlSize(.small)
                 .buttonStyle(.borderedProminent)
+            }
+        case .installing(let update):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Installing Findra v\(update.version) and restarting...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         case .failed(let message):
             Label(message, systemImage: "exclamationmark.triangle")

@@ -1,6 +1,6 @@
 import Foundation
 
-let appVersion = "1.2.1"
+let appVersion = "1.2.2"
 let appProtocolVersion = "1.1.2"
 
 enum EntryKind: String, Codable, CaseIterable {

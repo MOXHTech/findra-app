@@ -63,11 +63,21 @@ jobs:
             git push origin "${RELEASE_TAG}" || true
           fi
 
+          PREV_TAG="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)"
+          if [ -n "$PREV_TAG" ]; then
+            NOTES="$(git log "${PREV_TAG}..${RELEASE_TAG}" --pretty=format:'- %s')"
+          else
+            NOTES="$(git log -n 10 --pretty=format:'- %s')"
+          fi
+          if [ -z "$NOTES" ]; then
+            NOTES="- Maintenance release ${RELEASE_TAG}"
+          fi
+
           gh release create "${RELEASE_TAG}" \
             --title "Findra ${RELEASE_TAG}" \
             ${{ env.RELEASE_DRAFT == 'true' && '--draft' || '' }} \
             ${{ env.RELEASE_PRERELEASE == 'true' && '--prerelease' || '' }} \
-            --generate-notes \
+            --notes "$NOTES" \
             release/Findra-*-macos-*.dmg \
             release/Findra-*-macos-*.dmg.sha256 \
             release/Findra-*-macos-*.zip \

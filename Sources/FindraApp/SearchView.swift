@@ -497,15 +497,33 @@ private struct StatusBarView: View {
                 .help(model.indexStoreHelp)
 
             Spacer()
-            if let update = updater.state.availableUpdate {
+            switch updater.state {
+            case .available(let update):
                 Button {
-                    updater.openDownload()
+                    Task { await updater.downloadUpdate() }
                 } label: {
                     Label("Update v\(update.version)", systemImage: "arrow.down.circle.fill")
                         .foregroundStyle(Color.accentColor)
                 }
                 .buttonStyle(.plain)
-                .help("Download Findra v\(update.version)")
+                .help("Download and install Findra v\(update.version)")
+            case .downloading(let update, let progress):
+                HStack(spacing: 4) {
+                    ProgressView().controlSize(.mini)
+                    Text(progress.map { "Downloading v\(update.version) (\(Int(($0 * 100).rounded()))%)" } ?? "Downloading v\(update.version)...")
+                        .foregroundStyle(.secondary)
+                }
+            case .readyToInstall(let update, _):
+                Button {
+                    updater.restartAndInstall()
+                } label: {
+                    Label("Restart to Update v\(update.version)", systemImage: "arrow.clockwise.circle.fill")
+                        .foregroundStyle(.green)
+                }
+                .buttonStyle(.plain)
+                .help("Restart Findra to replace with v\(update.version)")
+            default:
+                EmptyView()
             }
             HStack(spacing: 6) {
                 Circle()
