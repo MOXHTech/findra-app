@@ -46,6 +46,10 @@ struct FindraApp: App {
                 Button("Report an Issue") {
                     NSWorkspace.shared.open(FindraLinks.issues)
                 }
+                Divider()
+                Button("Support Findra") {
+                    NSWorkspace.shared.open(FindraLinks.sponsor)
+                }
             }
         }
 

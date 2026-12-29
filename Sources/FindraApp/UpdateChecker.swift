@@ -5,6 +5,7 @@ import Foundation
 enum FindraLinks {
     static let website = URL(string: "https://findra.top")!
     static let help = URL(string: "https://findra.top")!
+    static let sponsor = URL(string: "https://findra.top/#sponsor")!
     static let repository = URL(string: "https://github.com/MOXHTech/findra-app")!
     static let releases = URL(string: "https://github.com/MOXHTech/findra-app/releases")!
     static let issues = URL(string: "https://github.com/MOXHTech/findra-app/issues")!
