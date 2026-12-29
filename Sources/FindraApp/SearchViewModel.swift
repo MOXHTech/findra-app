@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 @MainActor
@@ -53,6 +54,10 @@ final class SearchViewModel: ObservableObject {
     private var lastAutomaticListRefresh = Date.distantPast
     private var searchGeneration: UInt64 = 0
     private var ownerTask: Task<Void, Never>?
+    private var pendingOwners: [UInt64: FileEntry] = [:]
+    private var loadingOwnerIDs: Set<UInt64> = []
+    private var ownerCacheOrder: [UInt64] = []
+    private let ownerCacheLimit = 5_000
     private let pageSize = 1_000
 
     init(daemon: DaemonClient, preferences: PreferencesViewModel) {
@@ -96,7 +101,7 @@ final class SearchViewModel: ObservableObject {
     }
 
     var versionSummary: String {
-        let daemonVersion = stats?.daemonVersion.nilIfEmpty ?? "1.1.3"
+        let daemonVersion = stats?.daemonVersion.nilIfEmpty ?? appVersion
         return "Findra \(appVersion) · daemon \(daemonVersion)"
     }
 
@@ -238,7 +243,6 @@ final class SearchViewModel: ObservableObject {
             entries = page.entries
             totalMatches = page.totalMatches
             nextCursor = page.nextCursor
-            loadOwners(for: entries)
             selectedEntry = entries.first
             errorMessage = nil
         } catch is CancellationError {
@@ -251,6 +255,21 @@ final class SearchViewModel: ObservableObject {
             nextCursor = nil
             errorMessage = error.localizedDescription
         }
+    }
+
+    var tableSortOrder: [FileEntrySortComparator] {
+        get { [FileEntrySortComparator(field: sortBy, order: descending ? .reverse : .forward)] }
+        set {
+            guard let comparator = newValue.first else { return }
+            if sortBy != comparator.field { sortBy = comparator.field }
+            if descending != (comparator.order == .reverse) { descending = comparator.order == .reverse }
+        }
+    }
+
+    static func abbreviatedPath(_ path: String, home: String = NSHomeDirectory()) -> String {
+        if path == home { return "~" }
+        guard path.hasPrefix(home + "/") else { return path }
+        return "~" + path.dropFirst(home.count)
     }
 
     private func sortChanged() {
@@ -441,6 +460,24 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
+    func selectNext() {
+        guard !entries.isEmpty else {
+            selectedEntry = nil
+            return
+        }
+        let index = selectedEntry.flatMap { selected in entries.firstIndex { $0.id == selected.id } }
+        selectedEntry = entries[min((index ?? -1) + 1, entries.count - 1)]
+    }
+
+    func selectPrevious() {
+        guard !entries.isEmpty else {
+            selectedEntry = nil
+            return
+        }
+        let index = selectedEntry.flatMap { selected in entries.firstIndex { $0.id == selected.id } }
+        selectedEntry = entries[max((index ?? entries.count) - 1, 0)]
+    }
+
     func openSelected() {
         guard let url = selectedEntry?.fileURL else { return }
         NSWorkspace.shared.open(url)
@@ -485,7 +522,6 @@ final class SearchViewModel: ObservableObject {
                 entries.append(contentsOf: page.entries)
                 totalMatches = page.totalMatches
                 nextCursor = page.nextCursor
-                loadOwners(for: page.entries)
             } catch {
                 guard generation == searchGeneration else { return }
                 errorMessage = error.localizedDescription
@@ -538,30 +574,62 @@ final class SearchViewModel: ObservableObject {
         ownersByID[entry.id] ?? "-"
     }
 
-    private func loadOwners(for entries: [FileEntry]) {
-        ownerTask?.cancel()
-        let targets = entries.filter { ownersByID[$0.id] == nil }
-        guard !targets.isEmpty else { return }
-        ownerTask = Task.detached(priority: .utility) { [weak self] in
-            let pairs: [(UInt64, String)] = targets.map { entry in
-                guard let path = entry.path else { return (entry.id, "-") }
-                let owner = (try? FileManager.default.attributesOfItem(atPath: path)[.ownerAccountName] as? String) ?? "-"
-                return (entry.id, owner)
-            }
-            await MainActor.run {
-                guard let self, !Task.isCancelled else { return }
-                for (id, owner) in pairs {
-                    self.ownersByID[id] = owner
+    func ensureOwnerLoaded(for entry: FileEntry) {
+        guard ownersByID[entry.id] == nil, !loadingOwnerIDs.contains(entry.id) else { return }
+        pendingOwners[entry.id] = entry
+        guard ownerTask == nil else { return }
+        ownerTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(30))
+            guard let self else { return }
+            while !pendingOwners.isEmpty {
+                let targets = Array(pendingOwners.values.prefix(128))
+                for entry in targets {
+                    pendingOwners.removeValue(forKey: entry.id)
+                    loadingOwnerIDs.insert(entry.id)
                 }
-                if self.sortBy == .owner {
-                    self.sortVisibleResults()
+                let owners = await OwnerLookup.shared.owners(for: targets)
+                var updatedOwners = ownersByID
+                for (id, owner) in owners {
+                    if updatedOwners[id] == nil { ownerCacheOrder.append(id) }
+                    updatedOwners[id] = owner
+                    loadingOwnerIDs.remove(id)
                 }
+                if updatedOwners.count > ownerCacheLimit {
+                    let currentIDs = Set(entries.map(\.id))
+                    let candidates = ownerCacheOrder.filter { !currentIDs.contains($0) }
+                        + ownerCacheOrder.filter { currentIDs.contains($0) }
+                    let removed = Set(candidates.prefix(updatedOwners.count - ownerCacheLimit))
+                    for id in removed { updatedOwners.removeValue(forKey: id) }
+                    ownerCacheOrder.removeAll { removed.contains($0) }
+                }
+                ownersByID = updatedOwners
+                if sortBy == .owner { sortVisibleResults() }
             }
+            ownerTask = nil
         }
     }
 
-    private static func byteString(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        formatter.doesRelativeDateFormatting = false
+        return formatter
+    }()
+
+    static func byteString(_ bytes: UInt64) -> String {
+        byteFormatter.string(fromByteCount: Int64(clamping: bytes))
+    }
+
+    static func dateString(_ timestamp: Int64) -> String {
+        guard timestamp > 0 else { return "-" }
+        return dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
     }
 
     private func promptForPath(title: String, message: String, placeholder: String, confirmTitle: String) -> String? {
@@ -746,5 +814,82 @@ private extension FileEntry {
             return URL(fileURLWithPath: path)
         }
         return nil
+    }
+}
+
+// The serial queue owns the UID cache and keeps filesystem and account lookups off the main actor.
+private final class OwnerLookup: @unchecked Sendable {
+    static let shared = OwnerLookup()
+    private let queue = DispatchQueue(label: "com.findra.owners", qos: .utility)
+    private var usernames: [uid_t: String] = [:]
+
+    func owners(for entries: [FileEntry]) async -> [UInt64: String] {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                var owners: [UInt64: String] = [:]
+                for entry in entries {
+                    var info = stat()
+                    guard let path = entry.path, lstat(path, &info) == 0 else {
+                        owners[entry.id] = "-"
+                        continue
+                    }
+                    owners[entry.id] = self.username(for: info.st_uid)
+                }
+                continuation.resume(returning: owners)
+            }
+        }
+    }
+
+    private func username(for uid: uid_t) -> String {
+        if let name = usernames[uid] { return name }
+        var capacity = max(1024, Int(sysconf(_SC_GETPW_R_SIZE_MAX)))
+        var name = String(uid)
+        while capacity <= 1_048_576 {
+            var record = passwd()
+            var result: UnsafeMutablePointer<passwd>?
+            var buffer = [CChar](repeating: 0, count: capacity)
+            let code = buffer.withUnsafeMutableBufferPointer { buffer in
+                let code = getpwuid_r(uid, &record, buffer.baseAddress, buffer.count, &result)
+                if code == 0, result != nil, let pointer = record.pw_name {
+                    name = String(cString: pointer)
+                }
+                return code
+            }
+            if code == ERANGE {
+                capacity *= 2
+                continue
+            }
+            break
+        }
+        usernames[uid] = name
+        return name
+    }
+}
+
+struct FileEntrySortComparator: SortComparator {
+    var field: FileListSortField
+    var order: SortOrder = .forward
+
+    func compare(_ lhs: FileEntry, _ rhs: FileEntry) -> ComparisonResult {
+        let result: ComparisonResult
+        switch field {
+        case .name: result = lhs.name.localizedStandardCompare(rhs.name)
+        case .path: result = (lhs.path ?? "").localizedStandardCompare(rhs.path ?? "")
+        case .size: result = compareValues(lhs.size, rhs.size)
+        case .modTime: result = compareValues(lhs.modifiedAt, rhs.modifiedAt)
+        case .cTime: result = compareValues(lhs.createdAt, rhs.createdAt)
+        // Owner values are loaded asynchronously and sorted by the view model.
+        case .owner: result = .orderedSame
+        }
+        guard order == .reverse else { return result }
+        switch result {
+        case .orderedAscending: return .orderedDescending
+        case .orderedDescending: return .orderedAscending
+        case .orderedSame: return .orderedSame
+        }
+    }
+
+    private func compareValues<T: Comparable>(_ lhs: T, _ rhs: T) -> ComparisonResult {
+        lhs < rhs ? .orderedAscending : lhs > rhs ? .orderedDescending : .orderedSame
     }
 }

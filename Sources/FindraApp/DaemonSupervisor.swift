@@ -5,6 +5,10 @@ actor DaemonSupervisor {
 
     private var spawnedProcess: Process?
 
+    func hasSpawnedRunningDaemon() -> Bool {
+        spawnedProcess?.isRunning == true
+    }
+
     func ensureRunning(socketPath: String, forceRestart: Bool = false) async throws {
         if !forceRestart, FileManager.default.fileExists(atPath: socketPath) {
             return
@@ -69,9 +73,12 @@ actor DaemonSupervisor {
         let findraDir = URL(fileURLWithPath: NSHomeDirectory()).appending(path: ".findra")
         try FileManager.default.createDirectory(at: findraDir, withIntermediateDirectories: true)
         let logURL = findraDir.appending(path: "daemon.log")
-        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
 
         let logHandle = try FileHandle(forWritingTo: logURL)
+        defer { try? logHandle.close() }
         try logHandle.seekToEnd()
 
         let process = Process()

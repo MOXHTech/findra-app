@@ -41,6 +41,7 @@ enum DaemonClientError: LocalizedError {
 struct SocketDaemonClient: DaemonClient {
     private let socketPath: String
     private let supervisor: DaemonSupervisor
+    private static let ioQueue = DispatchQueue(label: "com.findra.daemon-io", qos: .userInitiated, attributes: .concurrent)
     private let maxFrameBytes: UInt32 = 256 * 1024 * 1024
 
     init(
@@ -64,34 +65,52 @@ struct SocketDaemonClient: DaemonClient {
 
     func statusUpdates() -> AsyncThrowingStream<IndexStats, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task.detached(priority: .utility) {
+            let connection = StatusConnection()
+            let task = Task {
                 do {
+                    try Task.checkCancellation()
                     try await supervisor.ensureRunning(socketPath: socketPath)
-                    let fd = try openSocket(socketPath)
-                    defer { close(fd) }
+                    try Task.checkCancellation()
+                    Self.ioQueue.async {
+                        do {
+                            guard !connection.isCancelled else { return }
+                            let fd = try openSocket(socketPath)
+                            guard connection.install(fd) else {
+                                close(fd)
+                                return
+                            }
+                            defer { connection.closeSocket() }
 
-                    let body = try JSONEncoder().encode(DaemonRequest.subscribeStatus)
-                    var frame = UInt32(body.count).bigEndianBytes
-                    frame.append(body)
-                    try writeAll(frame, to: fd)
+                            let body = try JSONEncoder().encode(DaemonRequest.subscribeStatus)
+                            var frame = UInt32(body.count).bigEndianBytes
+                            frame.append(body)
+                            try writeAll(frame, to: fd)
 
-                    while !Task.isCancelled {
-                        let response = try readResponse(from: fd, maxFrameBytes: maxFrameBytes)
-                        switch response {
-                        case .status(let stats):
-                            continuation.yield(stats)
-                        case .error(let message):
-                            throw DaemonClientError.daemon(message)
-                        default:
-                            throw DaemonClientError.unexpectedResponse
+                            while !connection.isCancelled {
+                                let response = try readResponse(from: fd, maxFrameBytes: maxFrameBytes)
+                                guard !connection.isCancelled else { break }
+                                switch response {
+                                case .status(let stats):
+                                    continuation.yield(stats)
+                                case .error(let message):
+                                    throw DaemonClientError.daemon(message)
+                                default:
+                                    throw DaemonClientError.unexpectedResponse
+                                }
+                            }
+                            continuation.finish()
+                        } catch {
+                            continuation.finish(throwing: error)
                         }
                     }
-                    continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { _ in
+                connection.cancel()
+                task.cancel()
+            }
         }
     }
 
@@ -184,7 +203,15 @@ struct SocketDaemonClient: DaemonClient {
     }
 
     func stopDaemon() async throws {
-        switch try await send(.stopDaemon) {
+        let response: DaemonResponse
+        do {
+            response = try await sendFrame(.stopDaemon, timeout: 1.5)
+        } catch DaemonClientError.notRunning {
+            return
+        } catch DaemonClientError.socket(let message) where message == "Connection refused" || message == "No such file or directory" {
+            return
+        }
+        switch response {
         case .daemonStopping:
             return
         case .error(let message):
@@ -206,29 +233,85 @@ struct SocketDaemonClient: DaemonClient {
         }
     }
 
-    private func sendFrame(_ request: DaemonRequest) async throws -> DaemonResponse {
-        try await Task.detached(priority: .userInitiated) {
-            let body = try JSONEncoder().encode(request)
-            var frame = UInt32(body.count).bigEndianBytes
-            frame.append(body)
+    private func sendFrame(_ request: DaemonRequest, timeout: TimeInterval = 10) async throws -> DaemonResponse {
+        try await withCheckedThrowingContinuation { continuation in
+            Self.ioQueue.async {
+                do {
+                    let body = try JSONEncoder().encode(request)
+                    var frame = UInt32(body.count).bigEndianBytes
+                    frame.append(body)
 
-            let fd = try openSocket(socketPath)
-            defer { close(fd) }
+                    let fd = try openSocket(socketPath, timeout: timeout)
+                    defer { close(fd) }
 
-            try writeAll(frame, to: fd)
-            return try readResponse(from: fd, maxFrameBytes: maxFrameBytes)
-        }.value
+                    try writeAll(frame, to: fd)
+                    continuation.resume(returning: try readResponse(from: fd, maxFrameBytes: maxFrameBytes))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 }
 
-private func openSocket(_ socketPath: String) throws -> Int32 {
+// Shutdown and close share the lock so cancellation cannot touch a reused descriptor.
+private final class StatusConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+
+    func install(_ fd: Int32) -> Bool {
+        lock.withLock {
+            guard !cancelled else { return false }
+            self.fd = fd
+            return true
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let fd { _ = Darwin.shutdown(fd, SHUT_RDWR) }
+        }
+    }
+
+    func closeSocket() {
+        lock.withLock {
+            if let fd { Darwin.close(fd) }
+            fd = nil
+        }
+    }
+}
+
+private func openSocket(_ socketPath: String, timeout: TimeInterval? = nil) throws -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else {
         throw DaemonClientError.socket(String(cString: strerror(errno)))
     }
 
+    var connected = false
+    defer {
+        if !connected { close(fd) }
+    }
+
+    var noSigpipe: Int32 = 1
+    guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout.size(ofValue: noSigpipe))) == 0 else {
+        throw DaemonClientError.socket(String(cString: strerror(errno)))
+    }
+    if let timeout {
+        var interval = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - timeout.rounded(.down)) * 1_000_000))
+        for option in [SO_RCVTIMEO, SO_SNDTIMEO] {
+            guard setsockopt(fd, SOL_SOCKET, option, &interval, socklen_t(MemoryLayout.size(ofValue: interval))) == 0 else {
+                throw DaemonClientError.socket(String(cString: strerror(errno)))
+            }
+        }
+    }
+
     guard FileManager.default.fileExists(atPath: socketPath) else {
-        close(fd)
         throw DaemonClientError.notRunning(socketPath)
     }
 
@@ -237,7 +320,6 @@ private func openSocket(_ socketPath: String) throws -> Int32 {
     try socketPath.withCString { pathPointer in
         let pathCapacity = MemoryLayout.size(ofValue: address.sun_path)
         if strlen(pathPointer) >= pathCapacity {
-            close(fd)
             throw DaemonClientError.socket("socket path is too long")
         }
         _ = withUnsafeMutablePointer(to: &address.sun_path) { tuplePointer in
@@ -254,9 +336,9 @@ private func openSocket(_ socketPath: String) throws -> Int32 {
     }
     guard connectResult == 0 else {
         let message = String(cString: strerror(errno))
-        close(fd)
         throw DaemonClientError.socket(message)
     }
+    connected = true
     return fd
 }
 
@@ -301,7 +383,7 @@ private func readExact(_ count: Int, from fd: Int32) throws -> Data {
     return data
 }
 
-private extension UInt32 {
+extension UInt32 {
     var bigEndianBytes: Data {
         var value = self.bigEndian
         return Data(bytes: &value, count: MemoryLayout<UInt32>.size)
@@ -309,7 +391,7 @@ private extension UInt32 {
 
     init(bigEndianBytes data: Data) {
         self = data.withUnsafeBytes { buffer in
-            UInt32(bigEndian: buffer.load(as: UInt32.self))
+            UInt32(bigEndian: buffer.loadUnaligned(as: UInt32.self))
         }
     }
 }

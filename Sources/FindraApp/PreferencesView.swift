@@ -1,9 +1,23 @@
 import SwiftUI
+import ServiceManagement
 
 @MainActor
 final class PreferencesViewModel: ObservableObject {
     @Published var launchAtLogin: Bool {
-        didSet { defaults.set(launchAtLogin, forKey: "launchAtLogin") }
+        didSet {
+            guard launchAtLogin != oldValue, !isUpdatingLoginItem else { return }
+            isUpdatingLoginItem = true
+            defer { isUpdatingLoginItem = false }
+            do {
+                try loginItem.setEnabled(launchAtLogin)
+                loginItemError = loginItem.isEnabled == launchAtLogin
+                    ? nil : "Allow Findra in System Settings > General > Login Items."
+                launchAtLogin = loginItem.isEnabled
+            } catch {
+                launchAtLogin = oldValue
+                loginItemError = "Could not update login item: \(error.localizedDescription)"
+            }
+        }
     }
     @Published var globalShortcut: String {
         didSet { defaults.set(globalShortcut, forKey: "globalShortcut") }
@@ -11,16 +25,28 @@ final class PreferencesViewModel: ObservableObject {
     @Published var skipPermissionOnboarding: Bool {
         didSet { defaults.set(skipPermissionOnboarding, forKey: "skipPermissionOnboarding") }
     }
+    @Published var automaticallyCheckForUpdates: Bool {
+        didSet { defaults.set(automaticallyCheckForUpdates, forKey: "automaticallyCheckForUpdates") }
+    }
+    @Published var dismissedStarBanner: Bool {
+        didSet { defaults.set(dismissedStarBanner, forKey: "dismissedStarBanner") }
+    }
     @Published private(set) var ignoredPermissionPaths: [String] {
         didSet { defaults.set(ignoredPermissionPaths, forKey: "ignoredPermissionPaths") }
     }
+    @Published private(set) var loginItemError: String?
+    private var isUpdatingLoginItem = false
+    private let loginItem: any LoginItemService
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, loginItem: any LoginItemService = SystemLoginItem()) {
         self.defaults = defaults
-        self.launchAtLogin = defaults.object(forKey: "launchAtLogin") as? Bool ?? true
+        self.loginItem = loginItem
+        self.launchAtLogin = loginItem.isEnabled
         self.globalShortcut = defaults.string(forKey: "globalShortcut") ?? "Option Space"
         self.skipPermissionOnboarding = defaults.object(forKey: "skipPermissionOnboarding") as? Bool ?? false
+        self.automaticallyCheckForUpdates = defaults.object(forKey: "automaticallyCheckForUpdates") as? Bool ?? true
+        self.dismissedStarBanner = defaults.object(forKey: "dismissedStarBanner") as? Bool ?? false
         self.ignoredPermissionPaths = defaults.stringArray(forKey: "ignoredPermissionPaths") ?? []
     }
 
@@ -40,12 +66,22 @@ final class PreferencesViewModel: ObservableObject {
 
 struct PreferencesView: View {
     @ObservedObject var model: PreferencesViewModel
+    @ObservedObject var updater: UpdateChecker
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Form {
+            Section {
+                aboutAndUpdatesCard
+            }
+
             Section("General") {
                 Toggle("Launch Findra at login", isOn: $model.launchAtLogin)
+                if let error = model.loginItemError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 LabeledContent("Global shortcut", value: model.globalShortcut)
                 Toggle("Hide permission warning", isOn: $model.skipPermissionOnboarding)
             }
@@ -80,7 +116,168 @@ struct PreferencesView: View {
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
         .padding()
-        .frame(width: 520)
+        .frame(width: 540)
         .background(FindraPalette.windowBackground(colorScheme))
+    }
+
+    private var aboutAndUpdatesCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                if let icon = NSApplication.shared.applicationIconImage {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 40, height: 40)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Findra")
+                        .font(.headline)
+                    Text("Version v\(appVersion)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer()
+                Button {
+                    Task { await updater.checkForUpdates() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if updater.state == .checking {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        Text("Check for Updates")
+                    }
+                }
+                .disabled(updater.state == .checking)
+            }
+
+            updateStatusRow
+
+            Divider()
+
+            HStack {
+                HStack(spacing: 6) {
+                    Text("Automatically check for updates")
+                    Image(systemName: "questionmark.circle")
+                        .foregroundStyle(.secondary)
+                        .help("Checks GitHub Releases once a day for new Findra versions.")
+                }
+                Spacer()
+                Toggle("", isOn: $model.automaticallyCheckForUpdates)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button {
+                    NSWorkspace.shared.open(FindraLinks.website)
+                } label: {
+                    Label("Website", systemImage: "globe")
+                }
+                Button {
+                    updater.openReleaseNotes()
+                } label: {
+                    Label("Release Notes", systemImage: "arrow.up.right.square")
+                }
+                Button {
+                    NSWorkspace.shared.open(FindraLinks.help)
+                } label: {
+                    Label("Help & Guide", systemImage: "graduationcap")
+                }
+                Spacer()
+            }
+
+            if !model.dismissedStarBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(.orange)
+                    Text("Enjoying Findra? Star us on GitHub.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Star on GitHub") {
+                        NSWorkspace.shared.open(FindraLinks.repository)
+                    }
+                    .controlSize(.small)
+                    Button {
+                        model.dismissedStarBanner = true
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var updateStatusRow: some View {
+        switch updater.state {
+        case .idle:
+            EmptyView()
+        case .checking:
+            Text("Checking GitHub Releases...")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .upToDate(let version):
+            Label("Findra v\(version) is up to date.", systemImage: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .available(let update):
+            HStack(spacing: 8) {
+                Label("Findra v\(update.version) is available.", systemImage: "arrow.down.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                Spacer()
+                Button("Download") {
+                    updater.openDownload()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+        case .failed(let message):
+            Label(message, systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+    }
+}
+
+@MainActor
+protocol LoginItemService {
+    var isEnabled: Bool { get }
+    func setEnabled(_ enabled: Bool) throws
+}
+
+@MainActor
+struct SystemLoginItem: LoginItemService {
+    private var isAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+            && NSClassFromString("XCTestCase") == nil
+    }
+
+    var isEnabled: Bool {
+        isAppBundle && SMAppService.mainApp.status == .enabled
+    }
+
+    func setEnabled(_ enabled: Bool) throws {
+        guard isAppBundle else {
+            throw CocoaError(.featureUnsupported)
+        }
+        if enabled {
+            try SMAppService.mainApp.register()
+        } else {
+            try SMAppService.mainApp.unregister()
+        }
     }
 }
